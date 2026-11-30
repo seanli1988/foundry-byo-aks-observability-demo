@@ -1,14 +1,18 @@
 import atexit
+import json
 import logging
 import os
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
 from azure.identity import DefaultAzureCredential
+from azure.keyvault.secrets import SecretClient
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -49,6 +53,97 @@ class AzureOtlpSession(requests.Session):
         return super().send(request, **kwargs)
 
 
+def collector_base_url(value):
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or not parsed.hostname.endswith(".svc.cluster.local")
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Collector endpoint must be an HTTPS Kubernetes service on port 443.")
+    return value.rstrip("/")
+
+
+class CollectorClientIdentity:
+    def __init__(self, credential, vault_url):
+        parsed = urlsplit(vault_url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or not parsed.hostname.endswith(".vault.azure.net")
+            or parsed.port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Collector credentials require an HTTPS Azure Key Vault URL.")
+        client = SecretClient(vault_url=vault_url, credential=credential)
+        try:
+            secret = client.get_secret("collector-client-certificate")
+        finally:
+            client.close()
+        try:
+            material = json.loads(secret.value)
+            values = {
+                "ca.pem": material["ca_certificate"],
+                "client.pem": material["client_certificate"],
+                "client.key": material["client_private_key"],
+            }
+            if not all(isinstance(value, str) and value for value in values.values()):
+                raise ValueError
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            raise ValueError("Collector client certificate bundle is invalid.") from None
+
+        self.directory = tempfile.TemporaryDirectory(prefix="vacation-collector-")
+        try:
+            for name, value in values.items():
+                path = Path(self.directory.name) / name
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    file.write(value)
+            self.ca_file = str(Path(self.directory.name) / "ca.pem")
+            self.cert_file = str(Path(self.directory.name) / "client.pem")
+            self.key_file = str(Path(self.directory.name) / "client.key")
+        except BaseException:
+            self.directory.cleanup()
+            raise
+
+    def close(self):
+        self.directory.cleanup()
+
+
+class CollectorOtlpSession(requests.Session):
+    def __init__(self, endpoint, identity):
+        super().__init__()
+        self.endpoint = urlsplit(endpoint)
+        self._collector_ca_file = identity.ca_file
+        self._collector_client_cert = (identity.cert_file, identity.key_file)
+        self.trust_env = False
+
+    def send(self, request, **kwargs):
+        target = urlsplit(request.url)
+        if (
+            target.scheme != "https"
+            or target.hostname != self.endpoint.hostname
+            or target.port != self.endpoint.port
+            or target.username is not None
+            or target.password is not None
+        ):
+            raise ValueError("Refusing to send collector credentials to another endpoint.")
+        kwargs["allow_redirects"] = False
+        kwargs["verify"] = self._collector_ca_file
+        kwargs["cert"] = self._collector_client_cert
+        return super().send(request, **kwargs)
+
+
 class VacationTelemetry:
     def __init__(self, model):
         self.model = model
@@ -64,14 +159,28 @@ class VacationTelemetry:
             "deployment.environment.name": "demo",
             "gen_ai.agent.name": "vacation-planner",
         })
-        endpoints = {
-            signal: os.environ[f"DEMO_OTLP_{signal.upper()}_ENDPOINT"]
-            for signal in ("metrics", "logs", "traces")
-        }
-        self.sessions = [
-            AzureOtlpSession(self.credential, endpoints[signal])
-            for signal in ("metrics", "logs", "traces")
-        ]
+        signals = ("metrics", "logs", "traces")
+        self.collector_identity = None
+        export_mode = os.getenv("DEMO_OTLP_EXPORT_MODE", "azure")
+        if export_mode == "azure":
+            endpoints = {
+                signal: os.environ[f"DEMO_OTLP_{signal.upper()}_ENDPOINT"]
+                for signal in signals
+            }
+            self.sessions = [
+                AzureOtlpSession(self.credential, endpoints[signal]) for signal in signals
+            ]
+        elif export_mode == "collector":
+            base_url = collector_base_url(os.environ["DEMO_COLLECTOR_ENDPOINT"])
+            self.collector_identity = CollectorClientIdentity(
+                self.credential, os.environ["DEMO_COLLECTOR_VAULT_URL"]
+            )
+            endpoints = {signal: f"{base_url}/v1/{signal}" for signal in signals}
+            self.sessions = [
+                CollectorOtlpSession(base_url, self.collector_identity) for _ in signals
+            ]
+        else:
+            raise ValueError("DEMO_OTLP_EXPORT_MODE must be azure or collector.")
         metric_exporter = OTLPMetricExporter(
             endpoint=endpoints["metrics"], session=self.sessions[0], timeout=15
         )
@@ -167,4 +276,6 @@ class VacationTelemetry:
             provider.shutdown()
         for session in self.sessions:
             session.close()
+        if self.collector_identity:
+            self.collector_identity.close()
         self.credential.close()

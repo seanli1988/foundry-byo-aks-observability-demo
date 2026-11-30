@@ -1,0 +1,52 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: ${env:POD_IP}:4318
+        tls:
+          cert_file: /etc/otel/tls/tls.crt
+          key_file: /etc/otel/tls/tls.key
+          client_ca_file: /etc/otel/tls/ca.crt
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384
+    spike_limit_mib: 80
+  batch:
+    timeout: 2s
+
+extensions:
+  health_check:
+    endpoint: ${env:POD_IP}:13133
+  azure_auth:
+    workload_identity:
+      client_id: ${env:AZURE_CLIENT_ID}
+      tenant_id: ${env:AZURE_TENANT_ID}
+      federated_token_file: ${env:AZURE_FEDERATED_TOKEN_FILE}
+    scopes:
+      - https://monitor.azure.com/.default
+
+exporters:
+  otlp_http/azure:
+    metrics_endpoint: ${env:DEMO_OTLP_METRICS_ENDPOINT}
+    logs_endpoint: ${env:DEMO_OTLP_LOGS_ENDPOINT}
+    traces_endpoint: ${env:DEMO_OTLP_TRACES_ENDPOINT}
+    auth:
+      authenticator: azure_auth
+
+service:
+  extensions: [health_check, azure_auth]
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/azure]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/azure]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/azure]
